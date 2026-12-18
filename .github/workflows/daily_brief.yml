@@ -29,6 +29,10 @@ on:
         description: "해설 생성 없이 수치 요약본만 발송 (Claude API 미사용 = 비용 0)"
         type: boolean
         default: false
+      token_expiry:
+        description: "(자동) 로컬 dispatcher 토큰 만료 시각 — dispatch-brief.ps1 이 채운다. 수동 실행 시 비워 둘 것"
+        type: string
+        default: ""
 
 jobs:
   send-brief:
@@ -64,6 +68,15 @@ jobs:
           # 자기 자신은 아직 success 가 아니므로 집계에 잡히지 않는다.
           count=$(printf '%s' "$runs" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("workflow_runs",[])))')
           echo "최근 12시간(UTC $since ~ $until) 성공한 실행: ${count}건"
+          # 같은 창에서 정시 경로(workflow_dispatch)가 상태와 무관하게 하나라도 도착했는지.
+          # 0 이면 로컬 dispatcher 가 GitHub 에 닿지 못한 것이다(토큰 만료·PC 꺼짐 등) -
+          # 아래 '정시 경로 이상 알림' 스텝이 이 값으로 문구를 고른다 (2026-12-19).
+          dispatched=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/daily_brief.yml/runs?per_page=20&event=workflow_dispatch&created=${since}..${until}" \
+            | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("workflow_runs",[])))')
+          echo "같은 창의 정시 경로(workflow_dispatch) 실행: ${dispatched}건"
+          echo "dispatched=${dispatched}" >> "$GITHUB_OUTPUT"
           if [ "$count" -gt 0 ]; then
             echo "정시 경로가 이미 브리핑을 보냈습니다 → 백업 크론 실행을 건너뜁니다."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -71,6 +84,39 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
         id: guard
+
+      # ★ 정시 경로 이상 알림 (2026-12-19).
+      #   2026-12-11~19 에 dispatcher 토큰이 만료돼 정시 dispatch 가 매번 401 로 실패했는데,
+      #   실패는 로컬 dispatch.log 에만 남고 이 백업 크론이 (늦은 시각에) 브리핑을 대신 보내
+      #   Actions 는 'success' 로 보였다. 8일간 아무도 몰랐다. 백업이 결과를 내더라도 정시
+      #   경로가 빠졌다는 사실은 사람에게 따로 알린다.
+      - name: 정시 경로 이상 알림 (백업 크론이 대신 발송할 때)
+        if: github.event_name == 'schedule' && steps.guard.outputs.skip == 'false'
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISPATCHED: ${{ steps.guard.outputs.dispatched }}
+        run: |
+          set -uo pipefail
+          if [ "${DISPATCHED:-0}" = "0" ]; then
+            text=$(printf '%s\n' \
+              "⚠️ [US 브리핑] 정시 경로 미도착" \
+              "로컬 PC 의 dispatch 요청이 GitHub 에 오지 않아 백업 크론이 대신 발송합니다(도착 지연)." \
+              "PC 의 %USERPROFILE%\.us-market-brief\dispatch.log 를 확인하세요." \
+              "HTTP 401 이면 토큰 만료 → GitHub 에서 토큰 재발급 후 scripts\setup-dispatch.ps1 재실행." \
+              "로그에 그 시각 기록이 없으면 PC 가 꺼져 있었던 것입니다.")
+          else
+            text=$(printf '%s\n' \
+              "⚠️ [US 브리핑] 정시 실행 실패" \
+              "정시 dispatch 는 도착했지만 실행이 성공하지 못해 백업 크론이 다시 시도합니다." \
+              "Actions 로그를 확인하세요: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions")
+          fi
+          echo "$text"
+          echo "::warning::정시 경로 이상 (dispatched=${DISPATCHED:-0})"
+          curl -sS -o /dev/null -w "telegram HTTP %{http_code}\n" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" || true
 
       - uses: actions/checkout@v4
         if: steps.guard.outputs.skip != 'true'
@@ -108,3 +154,41 @@ jobs:
           # USE_WEB_SEARCH: "1"
           # SKIP_ON_HOLIDAY: "0"
         run: python main.py
+
+      # ★ dispatcher 토큰 만료 사전 경보 (2026-12-19).
+      #   정시 경로의 GitHub 토큰은 만료일이 있고, 만료되면 dispatch 가 401 로 죽는다.
+      #   "만료일을 적어두세요"만으로는 막지 못했다(2026-12-11 만료, 8일간 미발견).
+      #   dispatch-brief.ps1 이 매번 API 응답 헤더 github-authentication-token-expiration
+      #   을 읽어 token_expiry 로 넘기고, 여기서 남은 일수가 기준 이하이면 텔레그램으로
+      #   알린다. 기준 이내에서는 매 실행마다 반복해 알린다(갱신할 때까지).
+      #   기준 변경(기본 14일):  gh variable set TOKEN_WARN_DAYS --body 21
+      #   ★ 값은 env 로만 넘긴다 - ${{ inputs.* }} 를 run 본문에 직접 쓰면 셸 주입이 된다.
+      - name: dispatcher 토큰 만료 사전 경보
+        if: always() && inputs.token_expiry != ''
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOKEN_EXPIRY: ${{ inputs.token_expiry }}
+          WARN_DAYS: ${{ vars.TOKEN_WARN_DAYS || '14' }}
+        run: |
+          set -uo pipefail
+          if ! exp_s=$(date -u -d "$TOKEN_EXPIRY" +%s 2>/dev/null); then
+            echo "::warning::토큰 만료 시각을 해석하지 못했습니다: $TOKEN_EXPIRY"
+            exit 0
+          fi
+          days=$(( (exp_s - $(date -u +%s)) / 86400 ))
+          exp_kst=$(TZ=Asia/Seoul date -d "@$exp_s" '+%Y-%m-%d %H:%M KST')
+          echo "dispatcher 토큰 만료: $exp_kst (남은 ${days}일, 경보 기준 ${WARN_DAYS}일)"
+          [ "$days" -gt "$WARN_DAYS" ] && exit 0
+          echo "::warning::dispatcher 토큰 만료 임박 - 남은 ${days}일 ($exp_kst)"
+          text=$(printf '%s\n' \
+            "🔑 브리핑 dispatcher 토큰이 ${days}일 뒤 만료됩니다 ($exp_kst)." \
+            "만료되면 정시 브리핑이 멈추고 백업 크론(지연 도착)만 남습니다." \
+            "1) https://github.com/settings/personal-access-tokens 에서 토큰 재발급(Regenerate)" \
+            "2) PC 에서: powershell -ExecutionPolicy Bypass -File .\scripts\setup-dispatch.ps1" \
+            "   (GitHub 에서 갱신만 하면 PC 에 저장된 토큰은 그대로입니다)")
+          curl -sS -o /dev/null -w "telegram HTTP %{http_code}\n" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" || true
+

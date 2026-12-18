@@ -77,7 +77,37 @@ $headers = @{
     "User-Agent"           = "us-market-brief-dispatcher"
     "X-GitHub-Api-Version" = "2022-11-28"
 }
-$body = @{ ref = $Ref } | ConvertTo-Json -Compress
+# ── 토큰 만료 시각 읽기 (2026-12-19) ─────────────────────────────────────────
+#   토큰이 2026-12-11 에 만료돼 8일간 정시 dispatch 가 401 로 실패했고, 그 사실은
+#   이 로그에만 남았다. GitHub 는 만료일이 있는 토큰의 모든 API 응답에
+#   github-authentication-token-expiration 헤더를 붙인다. 그것을 읽어 워크플로
+#   입력 token_expiry 로 넘기면, 워크플로가 기준일 이내일 때 텔레그램으로 경보한다
+#   (텔레그램 봇 토큰은 GitHub secrets 에만 있으므로 경보는 워크플로 쪽에서 보낸다).
+#   ★ 이 조회가 실패해도 dispatch 는 그대로 진행한다 - 경보 때문에 브리핑을 잃지 않는다.
+$tokenExpiry = $null
+try {
+    $probe = Invoke-WebRequest -UseBasicParsing -Uri "https://api.github.com/repos/$Repo" `
+        -Headers $headers -TimeoutSec 30
+    $tokenExpiry = "$($probe.Headers['github-authentication-token-expiration'])".Trim()
+    if ($tokenExpiry) {
+        $daysLeft = [math]::Floor(([datetime]::Parse($tokenExpiry.Replace(' UTC', 'Z')).ToUniversalTime() -
+                                   [datetime]::UtcNow).TotalDays)
+        Write-Log "토큰 만료: $tokenExpiry (남은 ${daysLeft}일)"
+    } else {
+        Write-Log "토큰 만료: 헤더 없음(만료일 없는 토큰이거나 GitHub 응답 형식 변경)"
+    }
+} catch {
+    # 만료된 토큰이면 여기서 401 이 나고, 아래 dispatch 도 같은 401 로 기록된다.
+    Write-Log "토큰 만료 조회 실패(무시하고 진행): $($_.Exception.Message)"
+    $tokenExpiry = $null
+}
+
+$bodyPlain = @{ ref = $Ref } | ConvertTo-Json -Compress
+if ($tokenExpiry) {
+    $body = @{ ref = $Ref; inputs = @{ token_expiry = $tokenExpiry } } | ConvertTo-Json -Compress
+} else {
+    $body = $bodyPlain
+}
 
 for ($i = 1; $i -le $MaxAttempts; $i++) {
     try {
@@ -89,6 +119,15 @@ for ($i = 1; $i -le $MaxAttempts; $i++) {
         $msg = $_.Exception.Message
         $code = $null
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        # ★ 422 + inputs 를 보냈다면 워크플로에 token_expiry 입력이 없는 것이다(예: 워크플로
+        #   변경이 아직 push 되지 않았거나 되돌려졌을 때). 경보 입력을 빼고 즉시 다시 보낸다 —
+        #   경보 기능 때문에 브리핑 자체가 막히면 안 된다.
+        if ($code -eq 422 -and $body -ne $bodyPlain) {
+            Write-Log "경고: HTTP 422 - 워크플로가 token_expiry 입력을 받지 않습니다. 입력 없이 다시 보냅니다."
+            $body = $bodyPlain
+            $i--
+            continue
+        }
         # 401/403/404 는 재시도해도 달라지지 않는다 — 토큰 권한이나 경로 문제다.
         if ($code -eq 401 -or $code -eq 403 -or $code -eq 404) {
             Write-Log "실패(재시도 안 함): HTTP $code - $msg"

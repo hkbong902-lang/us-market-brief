@@ -10,7 +10,10 @@
                             Permissions 섹션이 비활성이라 아래를 설정할 수 없다. 그리고 이 저장소는
                             공개라서 읽기는 통과하므로 토큰이 정상처럼 보인다(dispatch 만 403).
       Permissions       : Actions = Read and write  (Metadata: Read-only 는 자동 부여)
-      Expiration        : 만료일을 적어두세요. 만료되면 브리핑이 조용히 멈춥니다.
+      Expiration        : 만료 14일 전부터 매 정시 브리핑 때 텔레그램으로 경보가 온다
+                          (dispatch-brief.ps1 → 워크플로 '토큰 만료 사전 경보' 스텝, 2026-12-19).
+                          갱신은 GitHub 에서 재발급한 뒤 반드시 이 스크립트를 다시 실행할 것 —
+                          PC 에 저장된 토큰은 GitHub 쪽 갱신으로 바뀌지 않는다.
 
   실행 중 두 가지를 입력받습니다:
     1) 위 GitHub 토큰
