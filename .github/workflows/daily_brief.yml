@@ -119,6 +119,7 @@ jobs:
               "로컬 PC 의 dispatch 요청이 GitHub 에 오지 않아 백업 크론이 대신 발송합니다(도착 지연)." \
               "PC 의 %USERPROFILE%\.us-market-brief\dispatch.log 를 확인하세요." \
               "HTTP 401 이면 토큰 만료 → GitHub 에서 토큰 재발급 후 scripts\setup-dispatch.ps1 재실행." \
+              "'원격 이름을 확인할 수 없습니다' 면 PC 네트워크 장애(DNS 실패) → Wi-Fi 연결과 IP 충돌(이벤트 뷰어 > 시스템 로그 ID 4199)을 확인." \
               "로그에 그 시각 기록이 없으면 PC 가 꺼져 있었던 것입니다.")
           else
             text=$(printf '%s\n' \
